@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Web Arena Shooter - Multi-Map MVP</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #050505;
+            font-family: 'Segoe UI', sans-serif;
+            color: white;
+            user-select: none;
+        }
+
+        #crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 8px;
+            height: 8px;
+            background-color: #00ffcc;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 100;
+            box-shadow: 0 0 6px #00ffcc;
+        }
+
+        #ui-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background-color: rgba(0, 0, 0, 0.9);
+            z-index: 200;
+        }
+
+        .panel {
+            background: #111;
+            padding: 40px;
+            border-radius: 12px;
+            text-align: center;
+            border: 1px solid #333;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.7);
+        }
+
+        h1 { margin-top: 0; color: #00ffcc; letter-spacing: 2px; }
+        
+        button {
+            padding: 14px 28px;
+            background: #00ffcc;
+            color: black;
+            border: none;
+            border-radius: 6px;
+            font-weight: bold;
+            cursor: pointer;
+            margin: 8px;
+            font-size: 16px;
+            transition: all 0.2s;
+        }
+
+        button:hover { background: #00ccaa; transform: scale(1.05); }
+        button:disabled { background: #444; color: #888; transform: none; cursor: not-allowed; }
+
+        #game-ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 50;
+            pointer-events: none;
+            display: none;
+        }
+        
+        .hud-element {
+            margin: 5px 0;
+            text-shadow: 0 0 5px rgba(0,0,0,1);
+        }
+
+        .instructions {
+            font-size: 13px;
+            color: #666;
+            margin-top: 25px;
+            line-height: 1.5;
+        }
+
+        #matchmaking-status {
+            color: #ffaa00;
+            font-weight: bold;
+            margin: 15px 0;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="crosshair" style="display: none;"></div>
+    <div id="game-ui">
+        <h2 id="health-display" class="hud-element" style="color: #ff3333; margin: 0;">HP: 100</h2>
+        <h2 id="ammo-display" class="hud-element" style="color: #00ffcc; margin: 5px 0;">AMMO: 30 / 30</h2>
+        <h3 id="map-display" class="hud-element" style="color: #ffff00; margin: 5px 0;">MAP: Loading...</h3>
+        <p id="network-status" class="hud-element" style="color: #aaa; margin: 5px 0 0 0;">Status: Offline</p>
+    </div>
+
+    <div id="ui-container">
+        <div class="panel">
+            <h1>NET-ARENA</h1>
+            <p id="network-init-msg">Initializing local network client...</p>
+            <div id="matchmaking-status"></div>
+            
+            <hr style="border-color:#222; margin:20px 0;">
+            
+            <button id="find-1v1-btn" disabled>Find 1v1 Match</button>
+            <button id="find-2v2-btn" disabled>Find 2v2 Match</button>
+            <br>
+            <button id="solo-btn" style="background:#222; color:white; font-size: 13px; padding: 8px 16px;">Practice Offline</button>
+
+            <div class="instructions">
+                <strong>Controls:</strong><br>
+                WASD = Move | SPACE = Jump | Left CTRL = Slide Dash<br>
+                Left Click = Fire | R = Reload Weapon | Mouse = Look Around
+            </div>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js",
+                "peerjs": "https://esm.sh/peerjs@1.5.2"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import * as CANNON from 'cannon-es';
+        import Peer from 'peerjs';
+
+        /* ==========================================
+           1. SETUP ENGINE & CORE GLOBAL SYSTEMS
+        ========================================== */
+        const uiContainer = document.getElementById('ui-container');
+        const crosshair = document.getElementById('crosshair');
+        const gameUi = document.getElementById('game-ui');
+        const networkStatus = document.getElementById('network-status');
+        const ammoDisplay = document.getElementById('ammo-display');
+        const mapDisplay = document.getElementById('map-display');
+        const mmStatus = document.getElementById('matchmaking-status');
+
+        let isGameRunning = false;
+        let lastTime = performance.now();
+        const keys = {};
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x030305);
+        
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -24, 0) });
+        const physicsMaterial = new CANNON.Material("slippery");
+        const contactMat = new CANNON.ContactMaterial(physicsMaterial, physicsMaterial, { friction: 0.0, restitution: 0.0 });
+        world.addContactMaterial(contactMat);
+
+        /* ==========================================
+           2. DETAILED DYNAMIC MAP REGISTRY
+        ========================================== */
+        // Dynamic generation trackers to quickly tear down and rebuild layouts
+        let activeMapMeshes = [];
+        let activeMapBodies = [];
+        let mapTargets = [];
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.15);
+        scene.add(ambientLight);
+        
+        const stageLight = new THREE.PointLight(0x00ffcc, 3, 70);
+        stageLight.position.set(0, 15, 0);
+        scene.add(stageLight);
+
+        // Core Helper to safely generate static geometric colliders
+        function createStaticObstacle(width, height, depth, x, y, z, color = 0x1a1a24) {
+            const geometry = new THREE.BoxGeometry(width, height, depth);
+            const material = new THREE.MeshStandardMaterial({ color, roughness: 0.5 });
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.position.set(x, y, z);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+            activeMapMeshes.push(mesh);
+
+            const halfExtents = new CANNON.Vec3(width / 2, height / 2, depth / 2);
+            const body = new CANNON.Body({
+                type: CANNON.Body.STATIC,
+                shape: new CANNON.Box(halfExtents),
+                position: new CANNON.Vec3(x, y, z),
+                material: physicsMaterial
+            });
+            world.addBody(body);
+            activeMapBodies.push(body);
+
+            return mesh;
+        }
+
+        const MAPS = [
+            {
+                name: "Neon Courtyard",
+                fogColor: 0x030305,
+                lightColor: 0x00ffcc,
+                build: () => {
+                    // Outer bounds
+                    createStaticObstacle(120, 14, 2, 0, 7, -60);
+                    createStaticObstacle(120, 14, 2, 0, 7, 60);
+                    createStaticObstacle(2, 14, 120, -60, 7, 0);
+                    createStaticObstacle(2, 14, 120, 60, 7, 0);
+
+                    // Central monolithic towers
+                    createStaticObstacle(6, 12, 6, 0, 6, 0, 0x222233);
+                    createStaticObstacle(4, 8, 4, -20, 4, -20, 0x11111a);
+                    createStaticObstacle(4, 8, 4, 20, 4, 20, 0x11111a);
+                    createStaticObstacle(4, 8, 4, -20, 4, 20, 0x11111a);
+                    createStaticObstacle(4, 8, 4, 20, 4, -20, 0x11111a);
+
+                    // Interactive target practice cubes
+                    const t1 = createStaticObstacle(2.5, 5, 2.5, 0, 2.5, -15, 0xff2255); t1.userData = { isEnemy: true, health: 100 }; mapTargets.push(t1);
+                    const t2 = createStaticObstacle(2.5, 5, 2.5, 0, 2.5, 15, 0xff2255); t2.userData = { isEnemy: true, health: 100 }; mapTargets.push(t2);
+                }
+            },
+            {
+                name: "Pillar Labyrinth",
+                fogColor: 0x050208,
+                lightColor: 0xa832a4,
+                build: () => {
+                    // Outer bounds
+                    createStaticObstacle(120, 16, 2, 0, 8, -60);
+                    createStaticObstacle(120, 16, 2, 0, 8, 60);
+                    createStaticObstacle(2, 16, 120, -60, 8, 0);
+                    createStaticObstacle(2, 16, 120, 60, 8, 0);
+
+                    // Dense grid network of sight-blocking tactical pillars
+                    for (let x = -40; x <= 40; x += 20) {
+                        for (let z = -40; z <= 40; z += 20) {
+                            if (x === 0 && z === 0) continue; // Keep center clear
+                            createStaticObstacle(3.5, 14, 3.5, x, 7, z, 0x2d1f3d);
+                        }
+                    }
+
+                    // Scatter high value target objectives deep within corners
+                    const t1 = createStaticObstacle(2.5, 5, 2.5, -30, 2.5, -30, 0xff2255); t1.userData = { isEnemy: true, health: 100 }; mapTargets.push(t1);
+                    const t2 = createStaticObstacle(2.5, 5, 2.5, 30, 2.5, 30, 0xff2255); t2.userData = { isEnemy: true, health: 100 }; mapTargets.push(t2);
+                }
+            },
+            {
+                name: "Choke Point Divide",
+                fogColor: 0x020503,
+                lightColor: 0x32a852,
+                build: () => {
+                    // Outer bounds
+                    createStaticObstacle(120, 14, 2, 0, 7, -60);
+                    createStaticObstacle(120, 14, 2, 0, 7, 60);
+                    createStaticObstacle(2, 14, 120, -60, 7, 0);
+                    createStaticObstacle(2, 14, 120, 60, 7, 0);
+
+                    // Massive partition walls cutting across the map center with 3 tight gateways
+                    createStaticObstacle(45, 12, 4, -30, 6, 0, 0x1c2b1f);
+                    createStaticObstacle(45, 12, 4, 30, 6, 0, 0x1c2b1f);
+                    
+                    // Left and right flank cover blocks
+                    createStaticObstacle(8, 8, 8, -25, 4, -25, 0x111f14);
+                    createStaticObstacle(8, 8, 8, 25, 4, 25, 0x111f14);
+
+                    const t1 = createStaticObstacle(2.5, 5, 2.5, -5, 2.5, -5, 0xff2255); t1.userData = { isEnemy: true, health: 100 }; mapTargets.push(t1);
+                    const t2 = createStaticObstacle(2.5, 5, 2.5, 5, 2.5, 5, 0xff2255); t2.userData = { isEnemy: true, health: 100 }; mapTargets.push(t2);
+                }
+            }
+        ];
+
+        function loadArenaMap(index) {
+            // 1. Purge existing models
+            activeMapMeshes.forEach(mesh => scene.remove(mesh));
+            activeMapBodies.forEach(body => world.removeBody(body));
+            
+            activeMapMeshes = [];
+            activeMapBodies = [];
+            mapTargets = [];
+
+            // 2. Extract map metadata and apply configurations
+            const selectedMap = MAPS[index];
+            scene.fog = new THREE.Fog(selectedMap.fogColor, 20, 90);
+            renderer.setClearColor(selectedMap.fogColor);
+            stageLight.color.setHex(selectedMap.lightColor);
+            mapDisplay.innerText = `MAP: ${selectedMap.name.toUpperCase()}`;
+
+            // 3. Assemble level assets
+            selectedMap.build();
+
+            // 4. Force spawn positions away from geometric walls
+            playerBody.position.set(0, 3, 35);
+            playerBody.velocity.set(0, 0, 0);
+        }
+
+        // Global base floor plane always present under all map configurations
+        const baseFloorGeo = new THREE.PlaneGeometry(150, 150);
+        const baseFloorMat = new THREE.MeshStandardMaterial({ color: 0x111115, roughness: 0.6 });
+        const baseFloorMesh = new THREE.Mesh(baseFloorGeo, baseFloorMat);
+        baseFloorMesh.rotation.x = -Math.PI / 2;
+        baseFloorMesh.receiveShadow = true;
+        scene.add(baseFloorMesh);
+
+        const baseFloorBody = new CANNON.Body({ type: CANNON.Body.STATIC, shape: new CANNON.Plane(), material: physicsMaterial });
+        baseFloorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+        world.addBody(baseFloorBody);
+
+
+        /* ==========================================
+           3. WEAPON VIEWMODEL & AMMO/RELOAD MECHANICS
+        ========================================== */
+        const weaponGroup = new THREE.Group();
+        
+        const gunBody = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.65), new THREE.MeshStandardMaterial({ color: 0x22222b, roughness: 0.4 }));
+        weaponGroup.add(gunBody);
+
+        const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.45), new THREE.MeshStandardMaterial({ color: 0x00ffcc, emissive: 0x00ffcc }));
+        barrel.position.set(0, 0.05, -0.2);
+        weaponGroup.add(barrel);
+
+        weaponGroup.position.set(0.25, -0.25, -0.5);
+        camera.add(weaponGroup);
+        scene.add(camera);
+
+        const flashMesh = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, visible: false }));
+        flashMesh.position.set(0, 0.05, -0.45);
+        weaponGroup.add(flashMesh);
+
+        let currentAmmo = 30;
+        const maxAmmo = 30;
+        let isReloading = false;
+        let reloadTimer = 0;
+        const reloadDuration = 1.3;
+
+        function startReload() {
+            if (isReloading || currentAmmo === maxAmmo) return;
+            isReloading = true;
+            reloadTimer = 0;
+        }
+
+        /* ==========================================
+           4. FPS MOVEMENT RIGID CONTROLLER
+        ========================================== */
+        const pitchObject = new THREE.Object3D(); pitchObject.add(camera);
+        const yawObject = new THREE.Object3D(); yawObject.position.y = 2; yawObject.add(pitchObject);
+        scene.add(yawObject);
+
+        const playerBody = new CANNON.Body({
+            mass: 65, shape: new CANNON.Sphere(1.0), position: new CANNON.Vec3(0, 3, 35),
+            material: physicsMaterial, fixedRotation: true, linearDamping: 0.88
+        });
+        world.addBody(playerBody);
+
+        const moveSpeed = 165; const jumpForce = 11.5; const slideForce = 46;
+        let isSliding = false; let slideCooldown = 0; let isGrounded = false;
+
+        window.addEventListener('keydown', (e) => {
+            keys[e.code] = true;
+            if (e.code === 'KeyR') startReload();
+        });
+        window.addEventListener('keyup', (e) => keys[e.code] = false);
+
+        document.addEventListener('mousemove', (e) => {
+            if (document.pointerLockElement === document.body) {
+                yawObject.rotation.y -= e.movementX * 0.0022;
+                pitchObject.rotation.x -= e.movementY * 0.0022;
+                pitchObject.rotation.x = Math.max(-Math.PI/2.1, Math.min(Math.PI/2.1, pitchObject.rotation.x));
+            }
+        });
+
+        world.addEventListener('postStep', () => { isGrounded = Math.abs(playerBody.velocity.y) < 0.1; });
+
+        function updateController(delta) {
+            if (!isGameRunning) return;
+
+            if (slideCooldown > 0) slideCooldown -= delta;
+            if (slideCooldown <= 0.65) isSliding = false;
+
+            const inputDir = new THREE.Vector3(
+                (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0), 0,
+                (keys['KeyS'] ? 1 : 0) - (keys['KeyW'] ? 1 : 0)
+            ).normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), yawObject.rotation.y);
+
+            // Left Control Slide burst execution
+            if (keys['ControlLeft'] && isGrounded && slideCooldown <= 0 && inputDir.lengthSq() > 0) {
+                isSliding = true; slideCooldown = 1.4;
+                playerBody.velocity.x = inputDir.x * slideForce;
+                playerBody.velocity.z = inputDir.z * slideForce;
+            }
+
+            if (!isSliding) {
+                playerBody.applyForce(new CANNON.Vec3(inputDir.x * moveSpeed * playerBody.mass, 0, inputDir.z * moveSpeed * playerBody.mass), playerBody.position);
+            }
+
+            if (keys['Space'] && isGrounded) { playerBody.velocity.y = jumpForce; isGrounded = false; }
+
+            // Weapon sway modeling
+            const speed = new THREE.Vector2(playerBody.velocity.x, playerBody.velocity.z).length();
+            if (!isReloading) {
+                if (speed > 1 && isGrounded && !isSliding) {
+                    const bob = Math.sin(performance.now() * 0.012) * 0.018;
+                    weaponGroup.position.y = -0.25 + bob;
+                } else {
+                    weaponGroup.position.y = THREE.MathUtils.lerp(weaponGroup.position.y, -0.25, 0.1);
+                }
+            }
+
+            yawObject.position.copy(playerBody.position); yawObject.position.y += 0.7;
+            pitchObject.position.y = isSliding ? THREE.MathUtils.lerp(pitchObject.position.y, -0.4, 0.2) : THREE.MathUtils.lerp(pitchObject.position.y, 0, 0.1);
+        }
+
+        /* ==========================================
+           5. RAYCAST WEAPON TRACE & RELOAD ANIMATION LOOP
+        ========================================== */
+        const raycaster = new THREE.Raycaster();
+        
+        function fireWeapon() {
+            if (!isGameRunning || document.pointerLockElement !== document.body || isReloading) return;
+            
+            if (currentAmmo <= 0) {
+                startReload();
+                return;
+            }
+
+            currentAmmo--;
+            ammoDisplay.innerText = `AMMO: ${currentAmmo} / ${maxAmmo}`;
+
+            weaponGroup.position.z = -0.32;
+            flashMesh.material.visible = true;
+            setTimeout(() => { flashMesh.material.visible = false; }, 40);
+
+            raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+            const intersects = raycaster.intersectObjects(scene.children);
+            let hitPoint = null;
+
+            if (intersects.length > 0) {
+                const target = intersects[0].object; hitPoint = intersects[0].point;
+                if (target.userData.isEnemy) {
+                    target.userData.health -= 25;
+                    target.material.color.setHex(0xffffff);
+                    setTimeout(() => { target.material.color.setHex(0xff2255); }, 80);
+                    if (target.userData.health <= 0) target.position.y = -25;
+                }
+            } else {
+                hitPoint = raycaster.ray.at(100, new THREE.Vector3());
+            }
+
+            const weaponWorldPos = new THREE.Vector3();
+            barrel.getWorldPosition(weaponWorldPos);
+            drawTrace(hitPoint, weaponWorldPos);
+            broadcastAction({ type: 'shoot', origin: weaponWorldPos, target: hitPoint });
+        }
+
+        function drawTrace(endPoint, startPoint) {
+            const geometry = new THREE.BufferGeometry().setFromPoints([startPoint, endPoint]);
+            const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0x00ffcc }));
+            scene.add(line); setTimeout(() => scene.remove(line), 60);
+        }
+
+        function animateReload(delta) {
+            if (!isReloading) return;
+            reloadTimer += delta;
+            const progress = reloadTimer / reloadDuration;
+
+            if (progress >= 1) {
+                isReloading = false;
+                currentAmmo = maxAmmo;
+                ammoDisplay.innerText = `AMMO: ${currentAmmo} / ${maxAmmo}`;
+                weaponGroup.position.set(0.25, -0.25, -0.5);
+                weaponGroup.rotation.set(0, 0, 0);
+            } else {
+                const tiltAngle = Math.sin(progress * Math.PI) * 0.7;
+                weaponGroup.rotation.x = -tiltAngle;
+                weaponGroup.rotation.z = tiltAngle * 0.4;
+                weaponGroup.position.y = -0.25 - (tiltAngle * 0.3);
+            }
+        }
+
+        window.addEventListener('mousedown', fireWeapon);
+
+        /* ==========================================
+           6. SEED-BASED NETWORKING & MAP SYNCHRONIZATION
+        ========================================== */
+        const NAMESPACE = "vxp-arena-2026-pool-";
+        let peer = null;
+        let activeRoomType = null; 
+        let connections = [];
+        let remotePlayers = {};
+        let currentRoomIndex = 1;
+        let loadedMapIndex = 0;
+
+        const find1v1Btn = document.getElementById('find-1v1-btn');
+        const find2v2Btn = document.getElementById('find-2v2-btn');
+        const soloBtn = document.getElementById('solo-btn');
+        const netInitMsg = document.getElementById('network-init-msg');
+
+        const initNetwork = () => {
+            peer = new Peer();
+            peer.on('open', (id) => {
+                netInitMsg.innerText = "Network Engine Online. Ready to Queue.";
+                find1v1Btn.disabled = false;
+                find2v2Btn.disabled = false;
+            });
+            peer.on('error', (err) => {
+                if (err.type === 'unavailable-id') {
+                    currentRoomIndex++;
+                    tryRoomMatch();
+                }
+            });
+        };
+
+        function startMatchmaking(mode) {
+            activeRoomType = mode;
+            find1v1Btn.disabled = true;
+            find2v2Btn.disabled = true;
+            currentRoomIndex = 1;
+            tryRoomMatch();
+        }
+
+        function tryRoomMatch() {
+            const targetRoomID = `${NAMESPACE}${activeRoomType}-${currentRoomIndex}`;
+            mmStatus.innerText = `Scanning Room Slot #${currentRoomIndex}...`;
+
+            const testerConn = peer.connect(targetRoomID);
+            let hostFound = false;
+            
+            const timeout = setTimeout(() => {
+                testerConn.close();
+                if (!hostFound) {
+                    mmStatus.innerText = `Creating Server Instance at Room #${currentRoomIndex}...`;
+                    becomeHost(targetRoomID);
+                }
+            }, 1800);
+
+            testerConn.on('open', () => {
+                hostFound = true;
+                clearTimeout(timeout);
+                mmStatus.innerText = `Lobby Found! Requesting map data...`;
+                setupClientConnection(testerConn);
+            });
+        }
+
+        function becomeHost(roomID) {
+            peer.destroy();
+            
+            // Randomly pick one of our maps to host for this matchmaking round
+            loadedMapIndex = Math.floor(Math.random() * MAPS.length);
+            loadArenaMap(loadedMapIndex);
+
+            peer = new Peer(roomID);
+            peer.on('open', () => {
+                mmStatus.innerText = `Server Live! Waiting for players...`;
+                startGame();
+                networkStatus.innerText = `Match Status: Hosting (${activeRoomType})`;
+                
+                peer.on('connection', (incomingConn) => {
+                    setupHostConnection(incomingConn);
+                    // Force the connecting player to download the host's map
+                    setTimeout(() => {
+                        incomingConn.send({ type: 'map_sync', mapIndex: loadedMapIndex });
+                    }, 500);
+                });
+            });
+            peer.on('error', (err) => {
+                currentRoomIndex++;
+                tryRoomMatch();
+            });
+        }
+
+        function setupHostConnection(conn) {
+            connections.push(conn);
+            networkStatus.innerText = `Match Status: Connected (${connections.length + 1} Players)`;
+            conn.on('data', handleNetworkPayload);
+            conn.on('close', () => removeRemotePlayer(conn.peer));
+        }
+
+        function setupClientConnection(conn) {
+            connections.push(conn);
+            networkStatus.innerText = `Match Status: Syncing World Grid`;
+            conn.on('data', handleNetworkPayload);
+            conn.on('close', () => {
+                alert("Match terminated by host.");
+                location.reload();
+            });
+            startGame();
+        }
+
+        const remotePlayerGeo = new THREE.CylinderGeometry(0.7, 0.7, 2.2, 16);
+        const remotePlayerMat = new THREE.MeshStandardMaterial({ color: 0x0055ff, emissive: 0x001144 });
+
+        function handleNetworkPayload(data) {
+            if (data.type === 'state') {
+                if (!remotePlayers[data.id]) {
+                    const mesh = new THREE.Mesh(remotePlayerGeo, remotePlayerMat);
+                    mesh.castShadow = true; scene.add(mesh);
+                    remotePlayers[data.id] = mesh;
+                }
+                remotePlayers[data.id].position.copy(data.position);
+                remotePlayers[data.id].rotation.y = data.rotation;
+            } else if (data.type === 'shoot') {
+                drawTrace(data.target, data.origin);
+            } else if (data.type === 'map_sync') {
+                // Client catches the host's level context index and loads it locally
+                loadedMapIndex = data.mapIndex;
+                loadArenaMap(loadedMapIndex);
+                networkStatus.innerText = `Match Status: Connected (${activeRoomType})`;
+            }
+        }
+
+        function removeRemotePlayer(id) {
+            if (remotePlayers[id]) { scene.remove(remotePlayers[id]); delete remotePlayers[id]; }
+        }
+
+        function broadcastState() {
+            if (connections.length === 0) return;
+            const state = { type: 'state', id: peer.id, position: yawObject.position, rotation: yawObject.rotation.y };
+            connections.forEach(c => { if(c.open) c.send(state); });
+        }
+
+        function broadcastAction(action) {
+            connections.forEach(c => { if(c.open) c.send(action); });
+        }
+
+        find1v1Btn.onclick = () => startMatchmaking("1v1");
+        find2v2Btn.onclick = () => startMatchmaking("2v2");
+        soloBtn.onclick = () => { 
+            // Local offline plays load a random map instantly
+            loadArenaMap(Math.floor(Math.random() * MAPS.length));
+            startGame(); 
+        };
+
+        /* ==========================================
+           7. PHYSICS & RENDERING EXECUTION GAME LOOP
+        ========================================== */
+        function startGame() {
+            isGameRunning = true;
+            uiContainer.style.display = 'none';
+            crosshair.style.display = 'block';
+            gameUi.style.display = 'block';
+            document.body.requestPointerLock();
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = performance.now();
+            const delta = (time - lastTime) / 1000;
+            lastTime = time;
+
+            if (isGameRunning) {
+                world.step(1 / 60, delta, 3);
+                updateController(delta);
+                animateReload(delta);
+                broadcastState();
+
+                if (!isReloading) {
+                    weaponGroup.position.z = THREE.MathUtils.lerp(weaponGroup.position.z, -0.5, 0.16);
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        initNetwork();
+        animate();
+    </script>
+</body>
+</html>
